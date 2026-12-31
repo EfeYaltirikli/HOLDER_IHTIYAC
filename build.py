@@ -1,477 +1,559 @@
-"""Builds HOLDER_IHTIYAC.xlsx: holder need per scenario (max / min / own scenarios).
+"""Builds HOLDER_IHTIYAC.xlsx (v2): paste the holder table, get the estimated holder need.
 
-Formulas only (no macros). Greedy fill is exact here because the limits are nested
-(part max <= fixture group count <= total machines).
+Formulas only, no macros. The file has no data: the user's two-table block is pasted on PASTE!B1.
+Per scenario and machine type:
+  1. shared fixtures are split between the parts of a fixture group (or given by priority),
+  2. machines are given by priority number; equal numbers share what is left.
 """
+import os
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter as L
 from openpyxl.worksheet.datavalidation import DataValidation
-from openpyxl.formatting.rule import CellIsRule, FormulaRule
-from openpyxl.comments import Comment
+from openpyxl.formatting.rule import FormulaRule
 
-NP = 40      # part rows
-NH = 30      # holder columns
-NG = 20      # fixture groups
-NS = 10      # own scenarios
-P0 = 8       # first part row on Inputs / Calc_H / Scenarios
-PL = P0 + NP - 1
-HC0 = 5      # first holder column (E)
-M = "Inputs!$C$3"
-BLK = NP + 4
+NP, NH, NG, NO = 20, 20, 10, 10      # parts, holders per table, fixture groups, own scenarios
+NA = NP + 1                          # auto scenarios: balanced + each part first
+NS = NO + NA
+PR = 150                             # rows read on PASTE
+AREA = f"PASTE!$A$1:$AC${PR}"
 
 F = "Arial"
-f_norm = Font(name=F, size=10)
-f_bold = Font(name=F, size=10, bold=True)
-f_title = Font(name=F, size=14, bold=True)
-f_in = Font(name=F, size=10, color="0000FF")
-f_head = Font(name=F, size=10, bold=True, color="FFFFFF")
-fill_in = PatternFill("solid", fgColor="FFF2CC")
-fill_head = PatternFill("solid", fgColor="1F4E78")
-fill_sub = PatternFill("solid", fgColor="DDEBF7")
-fill_res = PatternFill("solid", fgColor="E2EFDA")
+norm, bold = Font(name=F, size=10), Font(name=F, size=10, bold=True)
+title, sub = Font(name=F, size=14, bold=True), Font(name=F, size=12, bold=True)
+fin, finb = Font(name=F, size=10, color="0000FF"), Font(name=F, size=10, bold=True, color="0000FF")
+fhead = Font(name=F, size=10, bold=True, color="FFFFFF")
+fred = Font(name=F, size=10, bold=True, color="C00000")
+fill = lambda c: PatternFill("solid", fgColor=c)
+YEL, HEAD, BLUE, GREEN = fill("FFF2CC"), fill("1F4E78"), fill("DDEBF7"), fill("E2EFDA")
+red, green = PatternFill(bgColor="FFC7CE"), PatternFill(bgColor="C6EFCE")
+redf, greenf = Font(color="9C0006", bold=True), Font(color="006100", bold=True)
 thin = Side(style="thin", color="BFBFBF")
 box = Border(left=thin, right=thin, top=thin, bottom=thin)
-center = Alignment(horizontal="center", vertical="center", wrap_text=True)
+CEN = Alignment(horizontal="center", vertical="center", wrap_text=True)
+LEFT = Alignment(horizontal="left", vertical="center")
 HIDE0 = '0;-0;"";@'
 
 wb = Workbook()
 
 
-def hc(j):           # holder column letter, j = 0..NH-1
-    return L(HC0 + j)
-
-
-def style(ws, rng, font=None, fill=None, border=True, align=None, fmt=None):
-    cells = ws[rng]
-    if not isinstance(cells, tuple): cells = ((cells,),)
-    elif cells and not isinstance(cells[0], tuple): cells = (cells,)
-    for row in cells:
+def style(ws, rng, font=norm, fl=None, align=CEN, fmt=None, border=True):
+    for row in ws[rng]:
         for c in row:
-            if font: c.font = font
-            if fill: c.fill = fill
-            if border: c.border = box
+            c.font = font
+            if fl: c.fill = fl
             if align: c.alignment = align
             if fmt: c.number_format = fmt
+            if border: c.border = box
 
 
-def header(ws, rng):
-    style(ws, rng, font=f_head, fill=fill_head, align=center)
+def head(ws, rng):
+    style(ws, rng, fhead, HEAD)
 
 
-# ---------------------------------------------------------------- README
+def put(ws, ref, v, font=norm):
+    ws[ref] = v
+    ws[ref].font = font
+
+
 rd = wb.active
 rd.title = "README"
+pa, pt, sc, rs, hs, au = (wb.create_sheet(n) for n in
+                          ("PASTE", "PARTS", "SCENARIOS", "RESULTS", "HOLDERS", "AUTO"))
+ci = wb.create_sheet("Calc_In")
+CH = [wb.create_sheet(f"Calc_H{m}") for m in (1, 2)]
+CS = [wb.create_sheet(f"Calc_S{m}") for m in (1, 2)]
+cn = wb.create_sheet("Calc_N")
+CX = [wb.create_sheet(f"Calc_X{m}") for m in (1, 2)]
+
+# ================================================================ README
 lines = [
-    ("Holder need calculator", f_title),
-    ("", None),
-    ("What you fill in (yellow cells, blue text):", f_bold),
-    ("1. Inputs  - C3: total number of machines.", None),
-    ("2. Inputs  - row 7 from column E: holder type names (up to 30).", None),
-    ("3. Inputs  - rows 8-47: part name, max machines it can run on at once, fixture group (optional),", None),
-    ("              and how many of each holder ONE machine needs for that part (full holder set).", None),
-    ("4. Fixtures - group name and how many fixtures exist (= max machines the group's parts can use together).", None),
-    ("5. Scenarios - type how many machines run each part, one column per scenario (optional).", None),
-    ("6. Inputs  - row 4: holders you have now, row 5: holders in open purchase requests.", None),
-    ("", None),
-    ("What you get:", f_bold),
-    ("Results - Max needed: the highest count of each holder over all valid machine splits = stock you need.", None),
-    ("Results - Missing now = Max - on hand. Missing after purchase = Max - on hand - purchase requested.", None),
-    ("Results - Min when all machines busy: the lowest count of each holder when every machine is running.", None),
-    ("Results - the two tables below show which machine split gives each max and each min.", None),
-    ("Scenarios - holder totals for your own splits, with checks for machine, part and fixture limits.", None),
-    ("", None),
-    ("Rules:", f_bold),
-    ("- Every machine cutting a part needs that part's full holder set (3 machines x 4 holders = 12).", None),
-    ("- A part can run on at most its 'Max machines at once' machines. Blank = no limit (total machines).", None),
-    ("- Parts in the same fixture group together use at most the group's fixture count. Blank count = no limit.", None),
-    ("- Blank fixture group = the part has its own fixture (only its own max applies).", None),
-    ("- Total machines used never exceeds the machine count.", None),
-    ("- Max and min are computed separately per holder type, so each holder can have its own worst case.", None),
-    ("", None),
-    ("The example data (PART-A ... PART-E, HSK holders, FX-1/FX-2) is only a sample: overwrite or delete it.", f_bold),
-    ("Do not edit the Calc_* sheets; they are the working sheets behind Results.", None),
+    ("Holder need calculator", title), ("", norm),
+    ("Steps", sub),
+    ("1. PASTE: copy your whole table (both machine types together) and paste it on cell B1.", norm),
+    ("2. PARTS: type the number of machines of each type.", norm),
+    ("    Give parts that use the same fixture the same fixture group (F1, F2 ...). Leave it blank if the fixture is not shared.", norm),
+    ("3. SCENARIOS: make your own scenarios (optional). Type priority 1, 2, 3 ... for the parts you want to run.", norm),
+    ("4. RESULTS: read the estimated need of each holder and how many are missing.", norm),
+    ("", norm),
+    ("How machines are given to parts", sub),
+    ("- One machine cutting a part uses one fixture and that part's full holder set.", norm),
+    ("- Priority 1 gets every machine it has fixtures for, then priority 2 gets from what is left, and so on.", norm),
+    ("- Parts with the same priority number share the machines by fixture count. Parts of one fixture group share about half and half.", norm),
+    ("- A part with no priority and no fixed number is not cut in that scenario.", norm),
+    ("- Parts in one fixture group never use more fixtures together than the group has.", norm),
+    ("- SPLIT (normal): parts of one group in the same scenario share its fixtures half and half. An odd one goes to the higher priority.", norm),
+    ("- PRIORITY: the higher priority part takes the shared fixtures first, the other part gets the rest.", norm),
+    ("- Fixed machines: type a number to set a part yourself. Fixed machines are given first.", norm),
+    ("", norm),
+    ("Fixtures in a group", sub),
+    ("- The group has as many fixtures as the largest fixture count of its parts (5 and 4 gives 5).", norm),
+    ("- If that is wrong, type the real number in the yellow cells of the group table on PARTS.", norm),
+    ("", norm),
+    ("Auto scenarios", sub),
+    ("- The file also makes its own scenarios: one balanced, and one for each part with that part first and the rest balanced.", norm),
+    ("- You can see them on AUTO. Set their weight to 0 on PARTS to leave them out.", norm),
+    ("", norm),
+    ("Estimated need", sub),
+    ("- It is the average of all scenarios with status OK, rounded up. Weight 2 counts a scenario twice, weight 0 leaves it out.", norm),
+    ("- Missing now = estimated need - IN USE. Missing after PO = estimated need - IN USE - PO.", norm),
+    ("- Max possible and Min all busy are the highest and lowest need over every possible machine split, not only the scenarios.", norm),
+    ("", norm),
+    ("Limits", sub),
+    (f"- {NP} different parts, {NH} holders per machine type, {NG} fixture groups, {NO} own scenarios.", norm),
+    ("- A blank row ends a table. If you paste a table with a different part order, check the yellow cells on PARTS and SCENARIOS again.", norm),
+    ("- Yellow cells are for you. Do not change the other cells.", norm),
 ]
-for i, (t, fnt) in enumerate(lines, 1):
-    c = rd.cell(i, 1, t)
-    c.font = fnt or f_norm
-rd.column_dimensions["A"].width = 110
+for i, (t, f) in enumerate(lines, 1):
+    put(rd, f"A{i}", t, f)
+rd.column_dimensions["A"].width = 125
 
-# ---------------------------------------------------------------- Inputs
-ws = wb.create_sheet("Inputs")
-ws["A1"] = "Inputs"; ws["A1"].font = f_title
-ws["A3"] = "Total machines"; ws["A3"].font = f_bold
-ws["C3"] = 8
-style(ws, "C3", font=f_in, fill=fill_in, fmt="0")
-ws["D3"] = "<- machines in the shop"; ws["D3"].font = f_norm
-ws["A2"] = "Yellow = you fill in. Holder cells = how many of that holder ONE machine needs for the part."
-ws["A2"].font = f_norm
-for r, t in ((4, "On hand (we have) ->"), (5, "Purchase requested ->"), (6, "Holder per machine:")):
-    ws[f"D{r}"] = t
-    ws[f"D{r}"].font = f_bold
-    ws[f"D{r}"].alignment = Alignment(horizontal="right")
-style(ws, f"{hc(0)}4:{hc(NH-1)}5", font=f_in, fill=fill_in, fmt="0", align=Alignment(horizontal="center"))
-for col, t in zip("ABCD", ["#", "Part", "Max machines at once", "Fixture group"]):
-    ws[f"{col}7"] = t
+# ================================================================ PASTE
+put(pa, "B1", "Paste your table here (cell B1)", finb)
+pa["B1"].fill = YEL
+for c, w in {"A": 6, "B": 16, "C": 26}.items():
+    pa.column_dimensions[c].width = w
 for j in range(NH):
-    ws.cell(7, HC0 + j)
-header(ws, f"A7:D7")
-style(ws, f"{hc(0)}7:{hc(NH-1)}7", font=Font(name=F, size=10, bold=True, color="0000FF"),
-      fill=fill_in, align=center)
-for i in range(NP):
-    r = P0 + i
-    ws.cell(r, 1, i + 1)
-style(ws, f"A{P0}:A{PL}", font=f_norm, align=center)
-style(ws, f"B{P0}:{hc(NH-1)}{PL}", font=f_in, fill=fill_in)
-style(ws, f"C{P0}:C{PL}", fmt="0", align=Alignment(horizontal="center"))
-style(ws, f"{hc(0)}{P0}:{hc(NH-1)}{PL}", fmt="0", align=Alignment(horizontal="center"))
-ws.row_dimensions[7].height = 45
-ws.column_dimensions["A"].width = 5
-ws.column_dimensions["B"].width = 22
-ws.column_dimensions["C"].width = 12
-ws.column_dimensions["D"].width = 21
-for j in range(NH):
-    ws.column_dimensions[hc(j)].width = 11
-ws.freeze_panes = f"{hc(0)}{P0}"
+    pa.column_dimensions[L(4 + j)].width = 10
 
-# sample data
-holders = ["HSK63 Shrink", "HSK63 Hydraulic", "HSK63 ER32", "HSK63 Weldon", "HSK63 Shell mill", "HSK100 Shrink"]
-parts = [  # name, max, group, counts
-    ("PART-A", 3, "FX-1", [6, 2, 1, 0, 1, 0]),
-    ("PART-B", 2, "FX-1", [4, 3, 0, 2, 0, 1]),
-    ("PART-C", 4, None, [2, 0, 3, 1, 1, 0]),
-    ("PART-D", 2, "FX-2", [8, 1, 0, 0, 2, 2]),
-    ("PART-E", 3, "FX-2", [3, 4, 2, 1, 0, 0]),
-]
-for j, h in enumerate(holders):
-    ws.cell(7, HC0 + j, h)
-for j, (have, pr) in enumerate([(20, 4), (10, 0), (8, 2), (4, 0), (5, 0), (2, 2)]):
-    ws.cell(4, HC0 + j, have); ws.cell(5, HC0 + j, pr)
-for i, (n, mx, g, cnt) in enumerate(parts):
-    r = P0 + i
-    ws.cell(r, 2, n); ws.cell(r, 3, mx)
-    if g: ws.cell(r, 4, g)
-    for j, v in enumerate(cnt):
-        ws.cell(r, HC0 + j, v)
-ws["B8"].comment = Comment("Example row. Overwrite with your own parts.", "HOLDER")
-
-dv_int = DataValidation(type="whole", operator="greaterThanOrEqual", formula1="0", allow_blank=True,
-                        showErrorMessage=True, error="Whole number >= 0")
-ws.add_data_validation(dv_int)
-dv_int.add(f"C{P0}:C{PL}"); dv_int.add(f"{hc(0)}{P0}:{hc(NH-1)}{PL}"); dv_int.add("C3"); dv_int.add(f"{hc(0)}4:{hc(NH-1)}5")
-dv_grp = DataValidation(type="list", formula1=f"=Fixtures!$A$5:$A${4+NG}", allow_blank=True,
-                        showErrorMessage=True, error="Pick a group from the Fixtures sheet (or leave blank)")
-ws.add_data_validation(dv_grp)
-dv_grp.add(f"D{P0}:D{PL}")
-
-# ---------------------------------------------------------------- Fixtures
-fx = wb.create_sheet("Fixtures")
-fx["A1"] = "Fixture groups"; fx["A1"].font = f_title
-fx["A2"] = "Parts that share a fixture: the group's parts together can run on at most 'Fixture count' machines."
-fx["A2"].font = f_norm
-for col, t in zip("ABC", ["Fixture group", "Fixture count", "Parts in group"]):
-    fx[f"{col}4"] = t
-header(fx, "A4:C4")
-for i in range(NG):
-    r = 5 + i
-    fx[f"C{r}"] = f'=IF(A{r}="","",COUNTIF(Inputs!$D${P0}:$D${PL},A{r}))'
-style(fx, f"A5:B{4+NG}", font=f_in, fill=fill_in)
-style(fx, f"C5:C{4+NG}", font=f_norm, align=Alignment(horizontal="center"))
-style(fx, f"B5:B{4+NG}", fmt="0", align=Alignment(horizontal="center"))
-fx["A5"], fx["B5"] = "FX-1", 3
-fx["A6"], fx["B6"] = "FX-2", 2
-fx.add_data_validation(dv2 := DataValidation(type="whole", operator="greaterThanOrEqual", formula1="0",
-                                             allow_blank=True, showErrorMessage=True, error="Whole number >= 0"))
-dv2.add(f"B5:B{4+NG}")
-fx.column_dimensions["A"].width = 18
-fx.column_dimensions["B"].width = 14
-fx.column_dimensions["C"].width = 14
-fx.freeze_panes = "A5"
-
-# ---------------------------------------------------------------- Calc_H (cleaned numbers)
-ch = wb.create_sheet("Calc_H")
-ch["A1"] = "Working sheet - do not edit. Cleaned inputs."
-ch["A1"].font = f_bold
-for col, t in zip("ABCD", ["#", "Max machines", "Group key", "Group cap"]):
-    ch[f"{col}7"] = t
-for j in range(NH):
-    ch.cell(7, HC0 + j, f"=Inputs!{hc(j)}7&\"\"")
-for i in range(NP):
-    r = P0 + i
-    ch[f"A{r}"] = i + 1
-    ch[f"B{r}"] = (f'=IF(TRIM(Inputs!B{r}&"")="",0,IF(Inputs!C{r}="",N({M}),'
-                   f'MAX(0,INT(N(Inputs!C{r})))))')
-    ch[f"C{r}"] = f'=IF(Inputs!D{r}="","#"&A{r},Inputs!D{r}&"")'
-    look = f"INDEX(Fixtures!$B$5:$B${4+NG},MATCH(Inputs!D{r},Fixtures!$A$5:$A${4+NG},0))"
-    ch[f"D{r}"] = f'=IF(Inputs!D{r}="",B{r},IFERROR(IF({look}="",N({M}),MAX(0,INT(N({look})))),0))'
-    for j in range(NH):
-        ch[f"{hc(j)}{r}"] = f"=MAX(0,N(Inputs!{hc(j)}{r}))"
-for c in ch[7]:
-    c.font = f_bold
-
-# rank sheets
-for name, op in (("Calc_RankMax", ">"), ("Calc_RankMin", "<")):
-    rk = wb.create_sheet(name)
-    rk["A1"] = f"Working sheet - do not edit. Order of parts ({'largest' if op == '>' else 'smallest'} holder count first)."
-    rk["A1"].font = f_bold
-    for j in range(NH):
-        col = hc(j)
-        for i in range(NP):
-            r = P0 + i
-            rk[f"{col}{r}"] = (f'=COUNTIF(Calc_H!{col}${P0}:{col}${PL},"{op}"&Calc_H!{col}{r})'
-                               f'+COUNTIF(Calc_H!{col}${P0}:{col}{r},Calc_H!{col}{r})')
-
-
-# greedy blocks
-def block_sheet(name, rank_sheet, is_max):
-    b = wb.create_sheet(name)
-    b["A1"] = (f"Working sheet - do not edit. Greedy fill: "
-               f"{'most holders first' if is_max else 'fewest holders first, all machines busy'}.")
-    b["A1"].font = f_bold
-    heads = ["Order", "Part #", "Part", "Holders / machine", "Max machines", "Group key", "Group cap",
-             "Machines", "Holders used"]
-    for j in range(NH):
-        s = 3 + j * BLK
-        col = hc(j)
-        b[f"A{s}"] = f'="Holder: "&Inputs!{col}7'
-        b[f"G{s}"] = "Total"
-        b[f"H{s}"] = f"=SUM(H{s+2}:H{s+1+NP})"
-        b[f"I{s}"] = f"=SUM(I{s+2}:I{s+1+NP})"
-        for c in b[s]:
-            c.font = f_bold
-        for k, t in enumerate(heads):
-            b.cell(s + 1, k + 1, t).font = f_bold
-        for k in range(NP):
-            r = s + 2 + k
-            b[f"A{r}"] = k + 1
-            b[f"B{r}"] = f"=MATCH(A{r},{rank_sheet}!{col}${P0}:{col}${PL},0)"
-            b[f"C{r}"] = f'=INDEX(Inputs!$B${P0}:$B${PL},B{r})&""'
-            b[f"D{r}"] = f"=INDEX(Calc_H!{col}${P0}:{col}${PL},B{r})"
-            b[f"E{r}"] = f"=INDEX(Calc_H!$B${P0}:$B${PL},B{r})"
-            b[f"F{r}"] = f"=INDEX(Calc_H!$C${P0}:$C${PL},B{r})"
-            b[f"G{r}"] = f"=INDEX(Calc_H!$D${P0}:$D${PL},B{r})"
-            fill = (f"MAX(0,MIN(E{r},N({M})-SUM(H${s+1}:H{r-1}),"
-                    f"G{r}-SUMIF(F${s+1}:F{r-1},F{r},H${s+1}:H{r-1})))")
-            b[f"H{r}"] = f"=IF(D{r}<=0,0,{fill})" if is_max else f"={fill}"
-            b[f"I{r}"] = f"=D{r}*H{r}"
-    b.column_dimensions["A"].width = 24
-    b.column_dimensions["C"].width = 18
-    return b
-
-
-block_sheet("Calc_Max", "Calc_RankMax", True)
-block_sheet("Calc_Min", "Calc_RankMin", False)
-
-
-def bs(j):
-    return 3 + j * BLK
-
-
-# ---------------------------------------------------------------- Results
-rs = wb.create_sheet("Results", 1)
-rs["A1"] = "Results"; rs["A1"].font = f_title
-rs["A3"] = "Total machines"; rs["C3"] = f"=N({M})"
-rs["A4"] = "Machines that can run at once"; rs["C4"] = f"=Calc_Min!H{bs(0)}"
-rs["D4"] = (f'=IF(C4<C3,"Not every machine can be busy with these limits: Min column uses "&C4&" machines","")')
-rs["A5"] = "Parts with an unknown fixture group"
-rs["C5"] = (f'=SUMPRODUCT((Inputs!$D${P0}:$D${PL}<>"")*'
-            f'(COUNTIF(Fixtures!$A$5:$A${4+NG},Inputs!$D${P0}:$D${PL})=0))')
-rs["D5"] = '=IF(C5>0,"Fix the group names on Inputs column D (they must match the Fixtures sheet)","")'
-for r in (3, 4, 5):
-    rs[f"A{r}"].font = f_bold
-    rs[f"C{r}"].font = f_bold
-    rs[f"C{r}"].alignment = Alignment(horizontal="center")
-    rs[f"D{r}"].font = Font(name=F, size=10, bold=True, color="C00000")
-
-H0 = 8
-for col, t in zip("ABCDEFG", ["Holder", "Max needed", "Min when all machines busy",
-                              "On hand", "Purchase requested", "Missing now", "Missing after purchase"]):
-    rs[f"{col}{H0-1}"] = t
-header(rs, f"A{H0-1}:G{H0-1}")
-rs.row_dimensions[H0-1].height = 45
-for j in range(NH):
-    r = H0 + j
-    rs[f"A{r}"] = f'=IF(Inputs!{hc(j)}7="","",Inputs!{hc(j)}7)'
-    rs[f"B{r}"] = f'=IF(A{r}="","",Calc_Max!I{bs(j)})'
-    rs[f"C{r}"] = f'=IF(A{r}="","",Calc_Min!I{bs(j)})'
-    rs[f"D{r}"] = f'=IF(A{r}="","",N(Inputs!{hc(j)}4))'
-    rs[f"E{r}"] = f'=IF(A{r}="","",N(Inputs!{hc(j)}5))'
-    rs[f"F{r}"] = f'=IF(A{r}="","",MAX(0,B{r}-D{r}))'
-    rs[f"G{r}"] = f'=IF(A{r}="","",MAX(0,B{r}-D{r}-E{r}))'
-rs[f"A{H0+NH}"] = "TOTAL"
-for cl in "BCDEFG":
-    rs[f"{cl}{H0+NH}"] = f"=SUM({cl}{H0}:{cl}{H0+NH-1})"
-style(rs, f"A{H0+NH}:G{H0+NH}", font=f_bold, fill=fill_sub, fmt="0", align=Alignment(horizontal="center"))
-style(rs, f"A{H0}:G{H0+NH-1}", font=f_norm, align=Alignment(horizontal="center"))
-style(rs, f"A{H0}:A{H0+NH-1}", align=Alignment(horizontal="left"))
-style(rs, f"B{H0}:B{H0+NH-1}", font=f_bold, fill=fill_res, fmt="0")
-style(rs, f"C{H0}:G{H0+NH-1}", fmt="0")
-rs.conditional_formatting.add(f"F{H0}:G{H0+NH}",
-                              FormulaRule(formula=[f"N(F{H0})>0"],  # N(): blank rows ("") must stay white
-                                          font=Font(color="C00000", bold=True), fill=PatternFill(bgColor="FFC7CE")))
-
-
-def split_table(top, title, blocksheet):
-    rs[f"A{top}"] = title
-    rs[f"A{top}"].font = Font(name=F, size=12, bold=True)
-    hr = top + 1
-    rs[f"A{hr}"] = "Part  \\  Holder"
-    for j in range(NH):
-        rs.cell(hr, 2 + j, f'=Inputs!{hc(j)}7&""')
-    header(rs, f"A{hr}:{L(1+NH)}{hr}")
+# ================================================================ Calc_In: find the tables
+put(ci, "A1", "Working sheet - do not edit.", bold)
+put(ci, "A2", "Label column")
+ci["B2"] = "=" + "".join(f'IF(COUNTIF(PASTE!${c}$1:${c}${PR},"*IN USE*")>0,{n},' for c, n in (("C", 3), ("B", 2), ("D", 4))) + "3)))"
+LAB = "Calc_In!$B$2"
+for r, t in ((3, "IN USE row"), (4, "First part row"), (5, "Name"), (6, "Last row")):
+    put(ci, f"A{r}", t)
+col = f"INDEX({AREA},0,{LAB})"
+ci["B3"] = f'=IFERROR(MATCH("*IN USE*",{col},0),0)'
+for a, b in (("B", "C"), ("C", "D")):
+    ci[f"{b}3"] = (f'=IF({a}3=0,0,IFERROR({a}3+MATCH("*IN USE*",INDEX({AREA},{a}3+1,{LAB}):INDEX({AREA},{PR},{LAB}),0),0))')
+for m, (a, nx) in enumerate((("B", "C"), ("C", "D"))):
+    ci[f"{a}4"] = (f'=IF({a}3=0,0,1+IFERROR({a}3+MATCH("*FIXTURE*",INDEX({AREA},{a}3+1,{LAB}):'
+                   f'INDEX({AREA},{a}3+6,{LAB}),0),{a}3+3))')
+    ci[f"{a}5"] = (f'=IF({a}3=0,"Machine type {m+1}",IF(TRIM(INDEX({AREA},{a}3,{LAB}-1)&"")="","Machine type {m+1}",'
+                   f'TRIM(INDEX({AREA},{a}3,{LAB}-1)&"")))')
+    ci[f"{a}6"] = f"=IF({nx}3>0,{nx}3-1,{PR})"
+NAME = ["Calc_In!$B$5", "Calc_In!$C$5"]
+RAW = 10                                         # raw part rows: type 1, then type 2
+for k, t in enumerate(("No", "Row", "Part", "First seen", "Index")):
+    put(ci, f"{L(k+1)}{RAW-1}", t, bold)
+for m, a in enumerate("BC"):
     for i in range(NP):
-        r = hr + 1 + i
-        rs[f"A{r}"] = f'=Inputs!B{P0+i}&""'
-        for j in range(NH):
-            s = bs(j)
-            rs.cell(r, 2 + j,
-                    f"=SUMIF({blocksheet}!$B${s+2}:$B${s+1+NP},{i+1},{blocksheet}!$H${s+2}:$H${s+1+NP})")
-    style(rs, f"A{hr+1}:{L(1+NH)}{hr+NP}", font=f_norm, fmt=HIDE0, align=Alignment(horizontal="center"))
-    style(rs, f"A{hr+1}:A{hr+NP}", align=Alignment(horizontal="left"))
-    tr = hr + NP + 1
-    rs[f"A{tr}"] = "Machines used"
+        r = RAW + m * NP + i
+        ci[f"A{r}"] = i + 1
+        ci[f"B{r}"] = f"=IF({a}$4=0,0,IF({a}$4+{i}>{a}$6,0,{a}$4+{i}))"
+        nm = f'IF(B{r}=0,"",TRIM(INDEX({AREA},B{r},{LAB}-1)&""))'
+        ci[f"C{r}"] = f"={nm}" if i == 0 else f'=IF(C{r-1}="","",{nm})'
+        ci[f"D{r}"] = (f'=IF(C{r}="",0,1)' if r == RAW else
+                       f'=IF(C{r}="",0,IF(SUMPRODUCT(--(C${RAW}:C{r-1}=C{r}))>0,0,1))')
+        ci[f"E{r}"] = f'=IF(D{r}=1,SUM(D${RAW}:D{r}),"")'
+RE = RAW + 2 * NP - 1
+
+# ================================================================ PARTS
+P0, PL = 10, 10 + NP - 1
+put(pt, "A1", "Parts, machines and shared fixtures", title)
+put(pt, "A2", "Yellow = you fill in. Part names and fixture counts come from PASTE.")
+put(pt, "A4", "Machine type", fhead); put(pt, "C4", "Number of machines", fhead)
+head(pt, "A4:C4")
+for r in (4, 5, 6): pt.merge_cells(f"A{r}:B{r}")
+for m in (0, 1):
+    pt[f"A{5+m}"] = f"={NAME[m]}"
+put(pt, "A7", "Weight of each auto scenario in the average (0 = leave out)", bold)
+pt["F7"] = 1
+MC = ["PARTS!$C$5", "PARTS!$C$6"]
+style(pt, "A5:B6", bold, align=LEFT)
+style(pt, "C5:C6", finb, YEL, fmt="0")
+style(pt, "F7:F7", finb, YEL)
+for c, t in zip("ABC", ("#", "Part", "Fixture group")):
+    pt[f"{c}{P0-1}"] = t
+pt[f"D{P0-1}"], pt[f"E{P0-1}"] = f'={NAME[0]}&" fixtures"', f'={NAME[1]}&" fixtures"'
+head(pt, f"A{P0-1}:E{P0-1}")
+for i in range(NP):
+    r = P0 + i
+    pt[f"A{r}"] = i + 1
+    pt[f"B{r}"] = f'=IFERROR(INDEX(Calc_In!$C${RAW}:$C${RE},MATCH(A{r},Calc_In!$E${RAW}:$E${RE},0)),"")'
+    for m, c in enumerate("DE"):
+        pt[f"{c}{r}"] = f'=IF(B{r}="","",Calc_H{m+1}!D{8+i})'
+style(pt, f"A{P0}:E{PL}")
+style(pt, f"B{P0}:B{PL}", bold, align=LEFT)
+style(pt, f"C{P0}:C{PL}", fin, YEL)
+# group table
+put(pt, "H8", "Fixture groups (yellow = type the real number only if the auto number is wrong)", bold)
+for c, t in zip("HIJKLM", ("Group", "Parts", f'={NAME[0]}&" auto"', f'={NAME[0]}&" real"',
+                           f'={NAME[1]}&" auto"', f'={NAME[1]}&" real"')):
+    pt[f"{c}{P0-1}"] = t
+head(pt, f"H{P0-1}:M{P0-1}")
+GL = P0 + NG - 1
+for g in range(NG):
+    r = P0 + g
+    pt[f"H{r}"] = f"F{g+1}"
+    pt[f"I{r}"] = f'=SUMPRODUCT(($C${P0}:$C${PL}=H{r})*($B${P0}:$B${PL}<>""))'
+    for m, c in enumerate("JL"):
+        pt[f"{c}{r}"] = f"=SUMPRODUCT(MAX(($C${P0}:$C${PL}=H{r})*Calc_H{m+1}!$D$8:$D${7+NP}))"
+style(pt, f"H{P0}:M{GL}", fmt=HIDE0)
+for c in "KM":
+    style(pt, f"{c}{P0}:{c}{GL}", fin, YEL, fmt="0")
+for c, w in dict(A=6, B=18, C=13, D=14, E=14, F=8, G=4, H=9, I=8, J=13, K=13, L=13, M=13).items():
+    pt.column_dimensions[c].width = w
+pt.row_dimensions[P0 - 1].height = 32
+pt.freeze_panes = f"C{P0}"
+
+
+def whole(ws, *rngs, op="greaterThanOrEqual", lo="0", msg="Whole number, 0 or more"):
+    dv = DataValidation(type="whole", operator=op, formula1=lo, allow_blank=True, showErrorMessage=True, error=msg)
+    ws.add_data_validation(dv)
+    for g in rngs: dv.add(g)
+
+
+def lst(ws, src, rng, msg):
+    dv = DataValidation(type="list", formula1=src, allow_blank=True, showErrorMessage=True, error=msg)
+    ws.add_data_validation(dv); dv.add(rng)
+
+
+whole(pt, "C5:C6", f"K{P0}:K{GL}", f"M{P0}:M{GL}")
+dvw = DataValidation(type="decimal", operator="greaterThanOrEqual", formula1="0", allow_blank=True,
+                     showErrorMessage=True, error="0 or more")
+pt.add_data_validation(dvw); dvw.add("F7")
+lst(pt, f"=$H${P0}:$H${GL}", f"C{P0}:C{PL}", "Pick F1 to F10 or leave it blank")
+
+# ================================================================ Calc_H1/2: clean numbers per part
+H0 = 8                                           # first holder column (H)
+C0, CL = 8, 7 + NP                               # part rows on all Calc sheets
+num = lambda x: f"IFERROR(MAX(0,VALUE({x})),0)"
+for m, w in enumerate(CH):
+    a = "BC"[m]
+    top = f"Calc_In!${a}$3"
+    put(w, "A1", "Working sheet - do not edit.", bold)
+    for c, t in zip("ABCDEFG", ("No", "Part", "Paste row", "Fixtures", "Group key", "Group fixtures", "Group order")):
+        put(w, f"{c}7", t, bold)
+    for r, t in ((3, "In use"), (4, "PO"), (5, "Holder")):
+        put(w, f"G{r}", t, bold)
     for j in range(NH):
-        cl = L(2 + j)
-        rs[f"{cl}{tr}"] = f"=SUM({cl}{hr+1}:{cl}{hr+NP})"
-    style(rs, f"A{tr}:{L(1+NH)}{tr}", font=f_bold, fill=fill_sub, fmt=HIDE0, align=Alignment(horizontal="center"))
-    rs.row_dimensions[hr].height = 45
-    return tr
+        c, pc = L(H0 + j), f"{LAB}+{j+1}"
+        h1, h2 = (f'TRIM(SUBSTITUTE(INDEX({AREA},{top}+{d},{pc})&"",CHAR(10)," "))' for d in (2, 3))
+        w[f"{c}5"] = f'=IF({top}=0,"",IF({h1}<>"",{h1},{h2}))'
+        w[f"{c}3"] = f'=IF({c}5="",0,{num(f"INDEX({AREA},{top},{pc})")})'
+        w[f"{c}4"] = f'=IF({c}5="",0,{num(f"INDEX({AREA},{top}+1,{pc})")})'
+    r1, r2 = RAW + m * NP, RAW + (m + 1) * NP - 1
+    for i in range(NP):
+        r, q = C0 + i, P0 + i
+        w[f"A{r}"] = i + 1
+        w[f"B{r}"] = f"=PARTS!B{q}"
+        w[f"C{r}"] = f'=IF(B{r}="",0,IFERROR(INDEX(Calc_In!$B${r1}:$B${r2},MATCH(B{r},Calc_In!$C${r1}:$C${r2},0)),0))'
+        w[f"D{r}"] = f"=IF(C{r}=0,0,INT({num(f'INDEX({AREA},C{r},{LAB})')}))"
+        w[f"E{r}"] = f'=IF(PARTS!C{q}="","#"&A{r},PARTS!C{q}&"")'
+        au_, re_ = "JL"[m], "KM"[m]
+        gm = f"MATCH(PARTS!C{q},PARTS!$H${P0}:$H${GL},0)"
+        w[f"F{r}"] = (f'=IF(PARTS!C{q}="",D{r},IFERROR(IF(INDEX(PARTS!${re_}${P0}:${re_}${GL},{gm})="",'
+                      f'INDEX(PARTS!${au_}${P0}:${au_}${GL},{gm}),INDEX(PARTS!${re_}${P0}:${re_}${GL},{gm})),0))')
+        w[f"G{r}"] = f"=MATCH(E{r},E${C0}:E${CL},0)"
+        for j in range(NH):
+            c = L(H0 + j)
+            w[f"{c}{r}"] = f'=IF(OR($C{r}=0,{c}$5=""),0,{num(f"INDEX({AREA},$C{r},{LAB}+{j+1})")})'
 
-
-t1 = H0 + NH + 3
-end1 = split_table(t1, "Machine split that gives each MAX (machines per part)", "Calc_Max")
-split_table(end1 + 3, "Machine split that gives each MIN with all machines busy (machines per part)", "Calc_Min")
-rs.column_dimensions["A"].width = 30
-for j in range(NH):
-    rs.column_dimensions[L(2 + j)].width = 13
-rs.freeze_panes = "B8"
-
-# ---------------------------------------------------------------- Scenarios
-red = PatternFill(bgColor="FFC7CE")
-green = PatternFill(bgColor="C6EFCE")
-redf = Font(color="9C0006", bold=True)
-sc = wb.create_sheet("Scenarios", 2)
-sc["A1"] = "Own scenarios"; sc["A1"].font = f_title
-sc["A3"] = "Type how many machines run each part (yellow). Red = a limit is broken, or more holders than on hand + requested. Scenario names in row 7 can be changed."
-sc["A3"].font = f_norm
-S0 = HC0  # first scenario column E
-SL = L(S0 + NS - 1)
-for col, t in zip("ABCD", ["#", "Part", "Max machines", "Fixture group"]):
-    sc[f"{col}7"] = t
-header(sc, "A7:D7")
-for k in range(NS):
-    sc.cell(7, S0 + k, f"Scenario {k+1}")
-style(sc, f"{L(S0)}7:{SL}7", font=Font(name=F, size=10, bold=True, color="0000FF"), fill=fill_in, align=center)
+# ================================================================ SCENARIOS (own)
+S0, BW = 6, 6                                    # first block column, block width (5 + spacer)
+R_NAME, R_MODE, R_W, R_HD = 5, 6, 7, 9
+R_MA, R_FA, R_US, R_ID, R_ST = PL + 2, PL + 3, PL + 4, PL + 5, PL + 6
+sb = lambda s: S0 + s * BW
+put(sc, "A1", "Own scenarios", title)
+put(sc, "A2", "Type priority 1, 2, 3 ... for the parts you want to run. Same number = they share. Blank = not cut in that scenario.")
+put(sc, "A3", "Fixed = your own number of machines (optional). The green columns show how many machines each part gets.")
+for r, t in ((R_NAME, "Scenario name"), (R_MODE, "Shared fixtures: SPLIT or PRIORITY"), (R_W, "Weight in the average (blank = 1)")):
+    put(sc, f"B{r}", t, bold)
+for c, t in zip("ABC", ("#", "Part", "Fixture group")):
+    sc[f"{c}{R_HD}"] = t
+sc[f"D{R_HD}"], sc[f"E{R_HD}"] = f"=PARTS!D{P0-1}", f"=PARTS!E{P0-1}"
+head(sc, f"A{R_HD}:E{R_HD}")
 for i in range(NP):
     r = P0 + i
     sc[f"A{r}"] = i + 1
-    sc[f"B{r}"] = f'=Inputs!B{r}&""'
-    sc[f"C{r}"] = f'=IF(B{r}="","",Calc_H!B{r})'
-    sc[f"D{r}"] = f'=Inputs!D{r}&""'
-style(sc, f"A{P0}:D{PL}", font=f_norm)
-style(sc, f"A{P0}:A{PL}", align=Alignment(horizontal="center"))
-style(sc, f"C{P0}:C{PL}", align=Alignment(horizontal="center"))
-style(sc, f"{L(S0)}{P0}:{SL}{PL}", font=f_in, fill=fill_in, fmt="0", align=Alignment(horizontal="center"))
-dv3 = DataValidation(type="whole", operator="greaterThanOrEqual", formula1="0", allow_blank=True,
-                     showErrorMessage=True, error="Whole number >= 0")
-sc.add_data_validation(dv3)
-dv3.add(f"{L(S0)}{P0}:{SL}{PL}")
-# example scenarios
-for (r, c, v) in [(8, 0, 3), (10, 0, 3), (11, 0, 2), (9, 1, 2), (10, 1, 4), (12, 1, 2)]:
-    sc.cell(r, S0 + c, v)
+    sc[f"B{r}"] = f"=PARTS!B{r}"
+    sc[f"C{r}"] = f'=PARTS!C{r}&""'
+    sc[f"D{r}"], sc[f"E{r}"] = f"=PARTS!D{r}", f"=PARTS!E{r}"
+style(sc, f"A{P0}:E{PL}")
+style(sc, f"B{P0}:B{PL}", bold, align=LEFT)
+for r, t in ((R_MA, "Machines available"), (R_FA, "Fixtures available for these parts"), (R_US, "Machines used"),
+             (R_ID, "Machines idle (no fixture left)"), (R_ST, "STATUS")):
+    put(sc, f"B{r}", t, bold)
 
-R_USED, R_LIM, R_MOK, R_POK, R_FOK, R_ST = PL + 2, PL + 3, PL + 4, PL + 5, PL + 6, PL + 7
-G0 = PL + 11  # fixture rows start
-GL = G0 + NG - 1
-HR0 = GL + 4   # holder rows start
-HRL = HR0 + NH - 1
-labels = {R_USED: "Machines used", R_LIM: "Total machines", R_MOK: "Machines over the total",
-          R_POK: "Parts over their max", R_FOK: "Fixture groups over / unknown", R_ST: "STATUS"}
-for r, t in labels.items():
-    sc[f"B{r}"] = t
-    sc[f"B{r}"].font = f_bold
-for k in range(NS):
-    cl = L(S0 + k)
-    sc[f"{cl}{R_USED}"] = f"=SUM({cl}{P0}:{cl}{PL})"
-    sc[f"{cl}{R_LIM}"] = f"=N({M})"
-    sc[f"{cl}{R_MOK}"] = f"=MAX(0,{cl}{R_USED}-{cl}{R_LIM})"
-    sc[f"{cl}{R_POK}"] = f"=SUMPRODUCT(--({cl}{P0}:{cl}{PL}>Calc_H!$B${P0}:$B${PL}))"
-    sc[f"{cl}{R_FOK}"] = (f'=SUMPRODUCT(($A${G0}:$A${GL}<>"")*({cl}{G0}:{cl}{GL}>$C${G0}:$C${GL}))'
-                         f'+SUMPRODUCT(({cl}{P0}:{cl}{PL}>0)*($D${P0}:$D${PL}<>"")'  # group not on Fixtures
-                         f'*(COUNTIF(Fixtures!$A$5:$A${4+NG},$D${P0}:$D${PL})=0))')
-    sc[f"{cl}{R_ST}"] = (f'=IF({cl}{R_USED}=0,"-",IF({cl}{R_MOK}+{cl}{R_POK}+{cl}{R_FOK}=0,'
-                         f'IF({cl}{R_USED}={cl}{R_LIM},"OK (all busy)","OK"),"CHECK"))')
-style(sc, f"B{R_USED}:{SL}{R_ST}", font=f_norm, fill=fill_sub, align=Alignment(horizontal="center"))
-style(sc, f"B{R_USED}:B{R_ST}", font=f_bold, align=Alignment(horizontal="left"))
-style(sc, f"{L(S0)}{R_ST}:{SL}{R_ST}", font=f_bold)
+# ================================================================ Calc_S1/2: scenario engine
+EW = 11                                          # engine block: fixed,in,prio,key,left,split,q1,room,quota,group machines,machines
+eb = lambda s: 2 + s * EW
+for m, w in enumerate(CS):
+    H = f"Calc_H{m+1}"
+    CNT, KEY, CAP, GO = (f"{H}!${c}${C0}:${c}${CL}" for c in "DEFG")
+    put(w, "A1", "Working sheet - do not edit.", bold)
+    for r, t in ((3, "Scenario"), (4, "Split shared"), (5, "Machines"), (6, "Left after fixed"),
+                 (CL + 2, "Used"), (CL + 3, "Fixtures"), (CL + 4, "Problems"), (CL + 5, "Weight")):
+        put(w, f"A{r}", t, bold)
+    for i in range(NP):
+        w[f"A{C0+i}"] = i + 1
+    for s in range(NS):
+        b = eb(s)
+        fx, on, pr, ky, lf, sp, q1, rm, qt, ga, al = (L(b + k) for k in range(EW))
+        R = lambda c: f"{c}${C0}:{c}${CL}"
+        own = s < NO
+        if own:
+            c0 = sb(s)
+            w[f"{fx}3"] = f"=SCENARIOS!{L(c0)}{R_NAME}"
+            w[f"{fx}4"] = f'=IF(UPPER(TRIM(SCENARIOS!{L(c0)}{R_MODE}&""))="PRIORITY",0,1)'
+        else:
+            k = s - NO                           # 0 = balanced, k = part k first
+            w[f"{fx}3"] = "Balanced" if k == 0 else f'=IF({H}!$B{C0+k-1}="","",{H}!$B{C0+k-1}&" first")'
+            w[f"{fx}4"] = 1
+        w[f"{fx}5"] = f"=INT(MAX(0,N({MC[m]})))"
+        w[f"{fx}6"] = f"=MAX(0,{fx}5-SUM({R(fx)}))"
+        for n_, t in zip((fx, on, pr, ky, lf, sp, q1, rm, qt, ga, al),
+                         ("Fixed", "In", "Priority", "Key", "Group left", "Split", "Quota 1", "Room", "Quota", "Group machines", "Machines")):
+            put(w, f"{n_}7", t, bold)
+        for i in range(NP):
+            r, q = C0 + i, P0 + i
+            if own:
+                fc = f"SCENARIOS!{L(c0+1+m)}{q}"
+                w[f"{fx}{r}"] = f'=IF(OR({H}!$B{r}="",{fc}=""),"",INT(MAX(0,N({fc}))))'
+                w[f"{pr}{r}"] = f'=IF({H}!$B{r}="",0,INT(MAX(0,N(SCENARIOS!{L(c0)}{q}))))'
+            else:
+                w[f"{fx}{r}"] = '=""'
+                w[f"{pr}{r}"] = f'=IF({H}!$B{r}="",0,{1 if k == 0 or i == k-1 else 2})'
+            w[f"{on}{r}"] = f'=IF(AND({fx}{r}="",{pr}{r}>0,{H}!$D{r}>0),1,0)'
+            w[f"{ky}{r}"] = f"=IF({on}{r}=1,{pr}{r}*100+$A{r},0)"
+            g = f"{KEY},{H}!$E{r}"
+            w[f"{lf}{r}"] = f"=MAX(0,{H}!$F{r}-SUMIFS({R(fx)},{g}))"
+            nth = f'COUNTIFS({g},{R(on)},1,{R(ky)},"<="&{ky}{r})'
+            tot = f"COUNTIFS({g},{R(on)},1)"
+            w[f"{sp}{r}"] = (f"=IF({on}{r}=0,0,IF({fx}$4=1,ROUNDUP({lf}{r}*{nth}/{tot},0)-ROUNDUP({lf}{r}*({nth}-1)/{tot},0),"
+                             f"IF({nth}=1,{lf}{r},0)))")
+            w[f"{q1}{r}"] = f"=MIN({H}!$D{r},{sp}{r})"
+            w[f"{rm}{r}"] = f"={on}{r}*({H}!$D{r}-{q1}{r})"
+            w[f"{qt}{r}"] = (f"=IF({on}{r}=0,0,{q1}{r}+MAX(0,MIN({rm}{r},{lf}{r}-SUMIFS({R(q1)},{g})"
+                             f'-SUMIFS({R(rm)},{g},{R(ky)},"<"&{ky}{r}))))')
+            T = f"SUMIFS({R(qt)},{R(pr)},{pr}{r})"
+            A = f'MAX(0,MIN({fx}$6-SUMIFS({R(qt)},{R(pr)},"<"&{pr}{r}),{T}))'
+            # equal priority: first between fixture groups (by quota), then inside the group (half and half)
+            Q = lambda op: f'SUMIFS({R(qt)},{R(pr)},{pr}{r},{GO},"{op}"&{H}!$G{r})'
+            w[f"{ga}{r}"] = f'=IF({qt}{r}=0,0,ROUND({A}*{Q("<=")}/{T},0)-ROUND({A}*{Q("<")}/{T},0))'
+            TG = f"SUMIFS({R(qt)},{R(pr)},{pr}{r},{g})"
+            QG = f'SUMIFS({R(qt)},{R(pr)},{pr}{r},{g},{R(ky)},"<="&{ky}{r})'
+            w[f"{al}{r}"] = (f'=IF({fx}{r}<>"",{fx}{r},IF({qt}{r}=0,0,'
+                             f"ROUND({ga}{r}*{QG}/{TG},0)-ROUND({ga}{r}*({QG}-{qt}{r})/{TG},0)))")
+        u = CL + 2
+        w[f"{fx}{u}"] = f"=SUM({R(al)})"
+        w[f"{fx}{u+1}"] = f"=SUM({R(qt)})+SUM({R(fx)})"
+        w[f"{fx}{u+2}"] = (f"=MAX(0,{fx}{u}-{fx}5)+SUMPRODUCT(--({R(al)}>{CNT}))"
+                           f"+SUMPRODUCT(--(SUMIF({KEY},{KEY},{R(al)})>{CAP}))")
+        if own:
+            wt = f"SCENARIOS!{L(c0)}{R_W}"
+            w[f"{fx}{u+3}"] = f'=IF(OR({fx}{u}=0,{fx}{u+2}>0),0,IF({wt}="",1,MAX(0,N({wt}))))'
+        elif k == 0:
+            w[f"{fx}{u+3}"] = f"=IF({fx}{u}=0,0,MAX(0,N(PARTS!$F$7)))"
+        else:                                    # part not on this machine type: same as balanced, skip
+            w[f"{fx}{u+3}"] = f"=IF(OR({fx}{u}=0,{H}!$D{C0+k-1}=0),0,MAX(0,N(PARTS!$F$7)))"
 
-sc[f"A{G0-2}"] = "Fixture group use"
-sc[f"A{G0-2}"].font = Font(name=F, size=12, bold=True)
-for col, t in zip("ABC", ["Group", "", "Fixture count"]):
-    sc[f"{col}{G0-1}"] = t
-for k in range(NS):
-    sc.cell(G0 - 1, S0 + k, f"={L(S0+k)}7")
-header(sc, f"A{G0-1}:{SL}{G0-1}")
-for g in range(NG):
-    r = G0 + g
-    fr = 5 + g
-    sc[f"A{r}"] = f'=Fixtures!A{fr}&""'
-    sc[f"C{r}"] = f'=IF(A{r}="","",IF(Fixtures!B{fr}="",N({M}),Fixtures!B{fr}))'
-    for k in range(NS):
-        cl = L(S0 + k)
-        sc[f"{cl}{r}"] = f'=IF($A{r}="","",SUMIF($D${P0}:$D${PL},$A{r},{cl}${P0}:{cl}${PL}))'
-style(sc, f"A{G0}:{SL}{GL}", font=f_norm, fmt="0", align=Alignment(horizontal="center"))
-
-sc[f"A{HR0-2}"] = "Holders needed"
-sc[f"A{HR0-2}"].font = Font(name=F, size=12, bold=True)
-for col, t in zip("ABCD", ["Holder", "Max needed", "On hand + requested", ""]):
-    sc[f"{col}{HR0-1}"] = t
-for k in range(NS):
-    sc.cell(HR0 - 1, S0 + k, f"={L(S0+k)}7")
-header(sc, f"A{HR0-1}:{SL}{HR0-1}")
-for j in range(NH):
-    r = HR0 + j
-    sc[f"A{r}"] = f'=Inputs!{hc(j)}7&""'
-    sc[f"B{r}"] = f'=IF(A{r}="","",Results!B{H0+j})'
-    sc[f"C{r}"] = f'=IF(A{r}="","",Results!D{H0+j}+Results!E{H0+j})'
-    for k in range(NS):
-        cl = L(S0 + k)
-        sc[f"{cl}{r}"] = f'=IF($A{r}="","",SUMPRODUCT({cl}${P0}:{cl}${PL},Calc_H!{hc(j)}${P0}:{hc(j)}${PL}))'
-style(sc, f"A{HR0}:{SL}{HRL}", font=f_norm, fmt="0", align=Alignment(horizontal="center"))
-style(sc, f"B{HR0}:B{HRL}", font=f_bold, fill=fill_res)
-sc.conditional_formatting.add(f"{L(S0)}{HR0}:{SL}{HRL}",
-                              FormulaRule(formula=[f'AND($A{HR0}<>"",N({L(S0)}{HR0})>N($C{HR0}))'], fill=red, font=redf))
-
-sc.conditional_formatting.add(f"{L(S0)}{P0}:{SL}{PL}",
-                              FormulaRule(formula=[f"N({L(S0)}{P0})>Calc_H!$B{P0}"], fill=red, font=redf))
-sc.conditional_formatting.add(f"{L(S0)}{G0}:{SL}{GL}",
-                              FormulaRule(formula=[f'AND($A{G0}<>"",N({L(S0)}{G0})>N($C{G0}))'], fill=red, font=redf))
-sc.conditional_formatting.add(f"{L(S0)}{R_MOK}:{SL}{R_FOK}",
-                              CellIsRule(operator="greaterThan", formula=["0"], fill=red, font=redf))
-sc.conditional_formatting.add(f"{L(S0)}{R_ST}:{SL}{R_ST}",
-                              FormulaRule(formula=[f'{L(S0)}{R_ST}="CHECK"'], fill=red, font=redf))
-sc.conditional_formatting.add(f"{L(S0)}{R_ST}:{SL}{R_ST}",
-                              FormulaRule(formula=[f'LEFT({L(S0)}{R_ST},2)="OK"'], fill=green,
-                                          font=Font(color="006100", bold=True)))
-sc.column_dimensions["A"].width = 18
-sc.column_dimensions["B"].width = 30
-sc.column_dimensions["C"].width = 13
-sc.column_dimensions["D"].width = 14
-for k in range(NS):
-    sc.column_dimensions[L(S0 + k)].width = 12
-sc.row_dimensions[7].height = 30
+# own scenario blocks
+for s in range(NO):
+    c0 = sb(s)
+    p, f1, f2, g1, g2 = (L(c0 + k) for k in range(5))
+    sc[f"{p}{R_NAME}"] = f"Scenario {s+1}"
+    sc[f"{p}{R_MODE}"] = "SPLIT"
+    style(sc, f"{p}{R_NAME}:{p}{R_W}", finb, YEL)
+    sc[f"{p}{R_HD}"] = "Priority"
+    for m, (fc, gc) in enumerate(((f1, g1), (f2, g2))):
+        sc[f"{fc}{R_HD}"] = f'="Fixed "&{NAME[m]}'
+        sc[f"{gc}{R_HD}"] = f'={NAME[m]}&" machines"'
+        e = eb(s); H = f"Calc_H{m+1}"; S = f"Calc_S{m+1}"; fxc, alc = L(e), L(e + EW - 1)
+        for i in range(NP):
+            sc[f"{gc}{P0+i}"] = f'=IF($B{P0+i}="","",{S}!{alc}{C0+i})'
+        u = CL + 2
+        sc[f"{gc}{R_MA}"] = f"={S}!{fxc}5"
+        sc[f"{gc}{R_FA}"] = f"={S}!{fxc}{u+1}"
+        sc[f"{gc}{R_US}"] = f"={S}!{fxc}{u}"
+        sc[f"{gc}{R_ID}"] = f"=IF({gc}{R_US}=0,0,MAX(0,{gc}{R_MA}-{gc}{R_US}))"
+        sc[f"{gc}{R_ST}"] = f'=IF({gc}{R_US}=0,"-",IF({S}!{fxc}{u+2}>0,"CHECK","OK"))'
+        rng = f"{gc}{P0}:{gc}{PL}"
+        sc.conditional_formatting.add(rng, FormulaRule(formula=[
+            f"OR(N({gc}{P0})>{H}!$D{C0},SUMIF({H}!$E${C0}:$E${CL},{H}!$E{C0},{S}!{alc}${C0}:{alc}${CL})>{H}!$F{C0})"],
+            fill=red, font=redf))
+        sc.conditional_formatting.add(f"{gc}{R_US}:{gc}{R_US}", FormulaRule(
+            formula=[f"{gc}{R_US}>{gc}{R_MA}"], fill=red, font=redf))
+        for txt, fl_, fo_ in (("CHECK", red, redf), ("OK", green, greenf)):
+            sc.conditional_formatting.add(f"{gc}{R_ST}:{gc}{R_ST}", FormulaRule(
+                formula=[f'{gc}{R_ST}="{txt}"'], fill=fl_, font=fo_))
+    head(sc, f"{p}{R_HD}:{g2}{R_HD}")
+    style(sc, f"{p}{P0}:{f2}{PL}", fin, YEL, fmt="0")
+    style(sc, f"{g1}{P0}:{g2}{PL}", bold, GREEN, fmt=HIDE0)
+    style(sc, f"{g1}{R_MA}:{g2}{R_ST}", bold, BLUE, fmt="0")
+    whole(sc, f"{p}{P0}:{p}{PL}", lo="1", msg="Whole number, 1 or more")
+    whole(sc, f"{f1}{P0}:{f2}{PL}")
+    lst(sc, '"SPLIT,PRIORITY"', f"{p}{R_MODE}", "SPLIT or PRIORITY")
+    d = DataValidation(type="decimal", operator="greaterThanOrEqual", formula1="0", allow_blank=True,
+                       showErrorMessage=True, error="0 or more")
+    sc.add_data_validation(d); d.add(f"{p}{R_W}")
+    sc.column_dimensions[p].width = 13
+    for c in (f1, f2, g1, g2): sc.column_dimensions[c].width = 11
+    sc.column_dimensions[L(c0 + 5)].width = 3
+for c, w in dict(A=5, B=36, C=10, D=11, E=11).items():
+    sc.column_dimensions[c].width = w
+sc.row_dimensions[R_HD].height = 45
 sc.freeze_panes = f"{L(S0)}{P0}"
 
-for n in ("Calc_H", "Calc_RankMax", "Calc_RankMin", "Calc_Max", "Calc_Min"):
-    wb[n].sheet_state = "hidden"
-    wb[n].sheet_properties.tabColor = "808080"
-wb["Inputs"].sheet_properties.tabColor = "FFC000"
-wb["Fixtures"].sheet_properties.tabColor = "FFC000"
-wb["Results"].sheet_properties.tabColor = "70AD47"
-wb["Scenarios"].sheet_properties.tabColor = "4472C4"
-wb.move_sheet("Inputs", -(wb.index(wb["Inputs"]) - 1))
-wb.move_sheet("Fixtures", -(wb.index(wb["Fixtures"]) - 2))
+# ================================================================ Calc_N: holders per scenario
+put(cn, "A1", "Working sheet - do not edit. Holders needed per scenario.", bold)
+N0 = [5, 5 + NH + 3]                             # first holder row per type; weight row is one above
+for m in (0, 1):
+    put(cn, f"A{N0[m]-1}", "Weight", bold)
+    for s in range(NS):
+        c = L(2 + s); e = eb(s); S = f"Calc_S{m+1}"; al = L(e + EW - 1)
+        cn[f"{c}{N0[m]-1}"] = f"={S}!{L(e)}{CL+5}"
+        for j in range(NH):
+            h = L(H0 + j)
+            cn[f"{c}{N0[m]+j}"] = f"=SUMPRODUCT({S}!{al}${C0}:{al}${CL},Calc_H{m+1}!${h}${C0}:${h}${CL})"
+
+# ================================================================ Calc_X1/2: exact max / min per holder
+XB = NP + 3
+xs = lambda j: 3 + j * XB
+for m, w in enumerate(CX):
+    H = f"Calc_H{m+1}"
+    put(w, "A1", "Working sheet - do not edit. Highest and lowest need over every possible split.", bold)
+    for j in range(NH):
+        h, t = L(H0 + j), xs(j)
+        put(w, f"A{t}", f"={H}!{h}5", bold)
+        for side, (c, op) in enumerate(((2, ">"), (9, "<"))):
+            od, no, hq, ct, gk, gc, mc = (L(c + k) for k in range(7))
+            w[f"{mc}{t}"] = f"=SUMPRODUCT({hq}{t+1}:{hq}{t+NP},{mc}{t+1}:{mc}{t+NP})"
+            HR = f"{H}!${h}${C0}:${h}${CL}"
+            for i in range(NP):
+                r = t + 1 + i
+                w[f"{od}{r}"] = (f'=COUNTIF({HR},"{op}"&{H}!{h}{C0+i})+COUNTIF({H}!${h}${C0}:{h}{C0+i},{H}!{h}{C0+i})')
+                w[f"{no}{r}"] = f"=MATCH({i+1},{od}${t+1}:{od}${t+NP},0)"
+                for cc, src in ((hq, h), (ct, "D"), (gk, "E"), (gc, "F")):
+                    w[f"{cc}{r}"] = f"=INDEX({H}!${src}${C0}:${src}${CL},{no}{r})"
+                used = "0" if i == 0 else f"SUM({mc}${t+1}:{mc}{r-1})"
+                ug = "0" if i == 0 else f"SUMIF({gk}${t+1}:{gk}{r-1},{gk}{r},{mc}${t+1}:{mc}{r-1})"
+                w[f"{mc}{r}"] = f"=MAX(0,MIN({ct}{r},INT(MAX(0,N({MC[m]})))-{used},{gc}{r}-{ug}))"
+
+# ================================================================ RESULTS
+put(rs, "A1", "Results", title)
+AR = AREA
+checks = [
+    f'=IF(Calc_In!B3=0,"Paste your table on PASTE, cell B1.",IF(Calc_In!C3=0,"Only one table found on PASTE.",IF(Calc_In!D3>0,"More than two tables on PASTE: only the first two are used.","")))',
+    f'=IF(Calc_In!B3=0,"",IF(OR(N({MC[0]})=0,AND(Calc_In!C3>0,N({MC[1]})=0)),"Type the number of machines on PARTS (C5 and C6).",""))',
+    f'=IF(MAX(Calc_In!E{RAW}:E{RE})>{NP},"More than {NP} different parts: the rest is not used.",'
+    + "".join(f'IF(AND(Calc_In!C{RAW+(m+1)*NP-1}<>"",Calc_In!{a}4+{NP}<=Calc_In!{a}6,INDEX({AR},Calc_In!{a}4+{NP},{LAB}-1)<>""),"A table has more than {NP} parts: the rest is not used.",'
+              for m, a in enumerate("BC"))
+    + "".join(f'IF(AND(Calc_In!{a}3>0,INDEX({AR},Calc_In!{a}3+2,{LAB}+{NH+1})<>""),"A table has more than {NH} holders: the rest is not used.",' for a in "BC")
+    + '""' + ")" * 5,
+    '=IF(' + "+".join(
+        f'SUMPRODUCT((Calc_In!C{RAW+m*NP}:C{RAW+(m+1)*NP-1}<>"")*(COUNTIF(Calc_In!C{RAW+m*NP}:C{RAW+(m+1)*NP-1},Calc_In!C{RAW+m*NP}:C{RAW+(m+1)*NP-1})>1))' for m in (0, 1))
+    + '>0,"The same part is written twice in one table: only the first row is used.","")',
+    '=IF(' + "+".join(
+        f'IF(Calc_In!{a}3=0,0,SUMPRODUCT((INDEX({AR},Calc_In!{a}4,{LAB}):INDEX({AR},Calc_In!{a}4+{NP-1},{LAB}+{NH})<>"")'
+        f'*(Calc_In!C{RAW+m*NP}:C{RAW+(m+1)*NP-1}<>"")*ISERROR(VALUE(INDEX({AR},Calc_In!{a}4,{LAB}):INDEX({AR},Calc_In!{a}4+{NP-1},{LAB}+{NH})&""))))'
+        for m, a in enumerate("BC"))
+    + '>0,"Some cells in your table are not numbers: they count as 0.","")',
+    '=IF(' + "+".join(f'COUNTIF(SCENARIOS!{L(S0)}{R_ST}:{L(sb(NO-1)+4)}{R_ST},"CHECK")' for _ in (0,))
+    + '>0,"A scenario on SCENARIOS has status CHECK: it is not in the average.","")',
+]
+for i, f in enumerate(checks):
+    put(rs, f"A{2+i}", f, fred)
+RT = [11, 11 + NH + 5]                           # first holder row per type
+hd = ("Holder", "IN USE", "PO", "Estimated need (average)", "Missing now", "Missing after PO",
+      "Highest in scenarios", "Missing after PO at highest", "Max possible", "Min all busy")
+WR = [f"Calc_N!$B${n-1}:${L(1+NS)}${n-1}" for n in N0]
+for m in (0, 1):
+    t = RT[m]; H = f"Calc_H{m+1}"; W = WR[m]
+    put(rs, f"A{t-2}", f'={NAME[m]}&": "&INT(N({MC[m]}))&" machines, average of "&COUNTIF({W.replace(L(1+NS), L(1+NO))},">0")&" own and "'
+                       f'&COUNTIF({W.replace("$B$", f"${L(2+NO)}$")},">0")&" auto scenarios"', sub)
+    for k, x in enumerate(hd): rs[f"{L(k+1)}{t-1}"] = x
+    head(rs, f"A{t-1}:J{t-1}")
+    rs.row_dimensions[t - 1].height = 45
+    for j in range(NH):
+        r, h, n = t + j, L(H0 + j), N0[m] + j
+        need = f"Calc_N!$B{n}:${L(1+NS)}{n}"
+        x = xs(j)
+        for c, f in zip("ABCDEFGHIJ", (
+                f"{H}!{h}5", f"{H}!{h}3", f"{H}!{h}4",
+                f"IF(SUM({W})=0,0,ROUNDUP(ROUND(SUMPRODUCT({W},{need})/SUM({W}),6),0))",
+                f"MAX(0,D{r}-B{r})", f"MAX(0,D{r}-B{r}-C{r})",
+                f"SUMPRODUCT(MAX(({W}>0)*{need}))", f"MAX(0,G{r}-B{r}-C{r})",
+                f"Calc_X{m+1}!H{x}", f"Calc_X{m+1}!O{x}")):
+            rs[f"{c}{r}"] = f"={f}" if c == "A" else f'=IF($A{r}="","",{f})'
+    z = t + NH
+    put(rs, f"A{z}", "TOTAL", bold)
+    for c in "BCDEFGHIJ": rs[f"{c}{z}"] = f"=SUM({c}{t}:{c}{z-1})"
+    style(rs, f"A{t}:J{z-1}")
+    style(rs, f"A{t}:A{z-1}", bold, align=LEFT)
+    style(rs, f"D{t}:D{z-1}", bold, GREEN)
+    style(rs, f"A{z}:J{z}", bold, BLUE)
+    for c in "EFH":
+        rs.conditional_formatting.add(f"{c}{t}:{c}{z}", FormulaRule(formula=[f"N({c}{t})>0"], fill=red, font=redf))
+rs.column_dimensions["A"].width = 22
+for c in "BCDEFGHIJ": rs.column_dimensions[c].width = 14
+
+# ================================================================ HOLDERS and AUTO (views)
+put(hs, "A1", "Holders needed in each scenario", title)
+put(hs, "A2", "Red = more than IN USE + PO. Weight 0 = not in the average.")
+put(au, "A1", "Auto scenarios: machines per part", title)
+put(au, "A2", "Balanced = all parts share the machines by fixture count. 'X first' = X gets its machines first, the rest is balanced. Shared fixtures are split half and half.")
+for m in (0, 1):
+    H, S = f"Calc_H{m+1}", f"Calc_S{m+1}"
+    t = 6 + m * (NH + 5)
+    put(hs, f"A{t-2}", f"={NAME[m]}", sub)
+    for c, x in zip("ABC", ("Holder", "IN USE + PO", "Estimated need")): hs[f"{c}{t-1}"] = x
+    for s in range(NS):
+        hs[f"{L(4+s)}{t-1}"] = f'={S}!{L(eb(s))}3&""'
+    last = L(3 + NS)
+    head(hs, f"A{t-1}:{last}{t-1}")
+    hs.row_dimensions[t - 1].height = 45
+    for j in range(NH):
+        r = t + j
+        hs[f"A{r}"] = f"={H}!{L(H0+j)}5"
+        hs[f"B{r}"] = f'=IF($A{r}="","",{H}!{L(H0+j)}3+{H}!{L(H0+j)}4)'
+        hs[f"C{r}"] = f"=RESULTS!D{RT[m]+j}"
+        for s in range(NS):
+            c = L(4 + s)
+            hs[f"{c}{r}"] = f'=IF(OR($A{r}="",{S}!{L(eb(s))}${CL+2}=0,{c}${t-1}=""),"",Calc_N!{L(2+s)}{N0[m]+j})'
+    style(hs, f"A{t}:{last}{t+NH-1}")
+    style(hs, f"A{t}:A{t+NH-1}", bold, align=LEFT)
+    style(hs, f"C{t}:C{t+NH-1}", bold, GREEN)
+    put(hs, f"A{t+NH}", "Weight in the average", bold)
+    for s in range(NS): hs[f"{L(4+s)}{t+NH}"] = f"=Calc_N!{L(2+s)}{N0[m]-1}"
+    style(hs, f"A{t+NH}:{last}{t+NH}", bold, BLUE)
+    hs.conditional_formatting.add(f"D{t}:{last}{t+NH-1}", FormulaRule(formula=[f"N(D{t})>N($B{t})"], fill=red, font=redf))
+
+    t = 6 + m * (NP + 6)
+    put(au, f"A{t-2}", f"={NAME[m]}", sub)
+    for c, x in zip("ABC", ("Part", "Fixture group", "Fixtures")): au[f"{c}{t-1}"] = x
+    last = L(3 + NA)
+    for k in range(NA): au[f"{L(4+k)}{t-1}"] = f'={S}!{L(eb(NO+k))}3&""'
+    head(au, f"A{t-1}:{last}{t-1}")
+    au.row_dimensions[t - 1].height = 45
+    for i in range(NP):
+        r = t + i
+        au[f"A{r}"], au[f"B{r}"], au[f"C{r}"] = f"=PARTS!B{P0+i}", f'=PARTS!C{P0+i}&""', f"=PARTS!{'DE'[m]}{P0+i}"
+        for k in range(NA):
+            c = L(4 + k)
+            au[f"{c}{r}"] = f'=IF(OR($A{r}="",{c}${t-1}=""),"",{S}!{L(eb(NO+k)+EW-1)}{C0+i})'
+    style(au, f"A{t}:{last}{t+NP-1}", fmt=HIDE0)
+    style(au, f"A{t}:A{t+NP-1}", bold, align=LEFT)
+    for d, x, src in ((0, "Machines used", CL + 2), (1, "Machines available", 5)):
+        put(au, f"A{t+NP+d}", x, bold)
+        for k in range(NA):
+            c = L(4 + k)
+            au[f"{c}{t+NP+d}"] = f'=IF({c}${t-1}="","",{S}!{L(eb(NO+k))}{src})'
+        style(au, f"A{t+NP+d}:{last}{t+NP+d}", bold, BLUE)
+for w, a, b, c in ((hs, 22, 12, 12), (au, 20, 12, 10)):
+    for x, y in zip("ABC", (a, b, c)): w.column_dimensions[x].width = y
+    for k in range(4, 4 + NS): w.column_dimensions[L(k)].width = 13
+    w.freeze_panes = "D4"
+
+for w in (ci, cn, *CH, *CS, *CX): w.sheet_state = "hidden"
+for w, c in ((pa, "FFC000"), (pt, "FFC000"), (sc, "FFC000"), (rs, "70AD47"), (hs, "4472C4"), (au, "4472C4")):
+    w.sheet_properties.tabColor = c
 wb.active = 1
-out = __file__.replace("build.py", "HOLDER_IHTIYAC.xlsx")
-wb.save(out)
-print("saved", out, [s.title for s in wb.worksheets])
+for w in wb.worksheets: w.sheet_view.tabSelected = w is pa
+wb.calculation.fullCalcOnLoad = True
+if __name__ == "__main__":
+    out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "HOLDER_IHTIYAC.xlsx")
+    wb.save(out)
+    print("saved", out)
