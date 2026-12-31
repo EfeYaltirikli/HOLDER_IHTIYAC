@@ -73,6 +73,7 @@ lines = [
     ("1. PASTE: copy your whole table (both machine types together) and paste it on cell B1.", norm),
     ("2. PARTS: type the number of machines of each type.", norm),
     ("    Give parts that use the same fixture the same fixture group (F1, F2 ...). Leave it blank if the fixture is not shared.", norm),
+    ("    Each machine type has its own group column: a fixture can be shared on one type and not on the other.", norm),
     ("3. SCENARIOS: make your own scenarios (optional). Type priority 1, 2, 3 ... for the parts you want to run.", norm),
     ("4. RESULTS: read the estimated need of each holder and how many are missing.", norm),
     ("", norm),
@@ -164,36 +165,37 @@ MC = ["PARTS!$C$5", "PARTS!$C$6"]
 style(pt, "A5:B6", bold, align=LEFT)
 style(pt, "C5:C6", finb, YEL, fmt="0")
 style(pt, "F7:F7", finb, YEL)
-for c, t in zip("ABC", ("#", "Part", "Fixture group")):
+for c, t in zip("ABCDEF", ("#", "Part", f'={NAME[0]}&" fixture group"', f'={NAME[1]}&" fixture group"',
+                            f'={NAME[0]}&" fixtures"', f'={NAME[1]}&" fixtures"')):
     pt[f"{c}{P0-1}"] = t
-pt[f"D{P0-1}"], pt[f"E{P0-1}"] = f'={NAME[0]}&" fixtures"', f'={NAME[1]}&" fixtures"'
-head(pt, f"A{P0-1}:E{P0-1}")
+head(pt, f"A{P0-1}:F{P0-1}")
+GC = [f"$C${P0}:$C${PL}", f"$D${P0}:$D${PL}"]     # fixture group column per machine type
 for i in range(NP):
     r = P0 + i
     pt[f"A{r}"] = i + 1
     pt[f"B{r}"] = f'=IFERROR(INDEX(Calc_In!$C${RAW}:$C${RE},MATCH(A{r},Calc_In!$E${RAW}:$E${RE},0)),"")'
-    for m, c in enumerate("DE"):
+    for m, c in enumerate("EF"):
         pt[f"{c}{r}"] = f'=IF(B{r}="","",Calc_H{m+1}!D{8+i})'
-style(pt, f"A{P0}:E{PL}")
+style(pt, f"A{P0}:F{PL}")
 style(pt, f"B{P0}:B{PL}", bold, align=LEFT)
-style(pt, f"C{P0}:C{PL}", fin, YEL)
+style(pt, f"C{P0}:D{PL}", fin, YEL)
 # group table
-put(pt, "H8", "Fixture groups (yellow = type the real number only if the auto number is wrong)", bold)
-for c, t in zip("HIJKLM", ("Group", "Parts", f'={NAME[0]}&" auto"', f'={NAME[0]}&" real"',
-                           f'={NAME[1]}&" auto"', f'={NAME[1]}&" real"')):
-    pt[f"{c}{P0-1}"] = t
-head(pt, f"H{P0-1}:M{P0-1}")
+put(pt, "H8", "Fixture groups, separate for each machine type (yellow = type the real number only if the auto number is wrong)", bold)
+pt[f"H{P0-1}"] = "Group"
 GL = P0 + NG - 1
-for g in range(NG):
-    r = P0 + g
-    pt[f"H{r}"] = f"F{g+1}"
-    pt[f"I{r}"] = f'=SUMPRODUCT(($C${P0}:$C${PL}=H{r})*($B${P0}:$B${PL}<>""))'
-    for m, c in enumerate("JL"):
-        pt[f"{c}{r}"] = f"=SUMPRODUCT(MAX(($C${P0}:$C${PL}=H{r})*Calc_H{m+1}!$D$8:$D${7+NP}))"
-style(pt, f"H{P0}:M{GL}", fmt=HIDE0)
-for c in "KM":
+for m, cc in enumerate(("IJK", "LMN")):
+    for c, t in zip(cc, ("parts", "auto", "real")):
+        pt[f"{c}{P0-1}"] = f'={NAME[m]}&" {t}"'
+    for g in range(NG):
+        r = P0 + g
+        pt[f"H{r}"] = f"F{g+1}"
+        pt[f"{cc[0]}{r}"] = f'=SUMPRODUCT(({GC[m]}=$H{r})*($B${P0}:$B${PL}<>""))'
+        pt[f"{cc[1]}{r}"] = f"=SUMPRODUCT(MAX(({GC[m]}=$H{r})*Calc_H{m+1}!$D$8:$D${7+NP}))"
+head(pt, f"H{P0-1}:N{P0-1}")
+style(pt, f"H{P0}:N{GL}", fmt=HIDE0)
+for c in "KN":
     style(pt, f"{c}{P0}:{c}{GL}", fin, YEL, fmt="0")
-for c, w in dict(A=6, B=18, C=13, D=14, E=14, F=8, G=4, H=9, I=8, J=13, K=13, L=13, M=13).items():
+for c, w in dict(A=6, B=18, C=14, D=14, E=12, F=12, G=4, H=9, I=12, J=12, K=12, L=12, M=12, N=12).items():
     pt.column_dimensions[c].width = w
 pt.row_dimensions[P0 - 1].height = 32
 pt.freeze_panes = f"C{P0}"
@@ -210,11 +212,11 @@ def lst(ws, src, rng, msg):
     ws.add_data_validation(dv); dv.add(rng)
 
 
-whole(pt, "C5:C6", f"K{P0}:K{GL}", f"M{P0}:M{GL}")
+whole(pt, "C5:C6", f"K{P0}:K{GL}", f"N{P0}:N{GL}")
 dvw = DataValidation(type="decimal", operator="greaterThanOrEqual", formula1="0", allow_blank=True,
                      showErrorMessage=True, error="0 or more")
 pt.add_data_validation(dvw); dvw.add("F7")
-lst(pt, f"=$H${P0}:$H${GL}", f"C{P0}:C{PL}", "Pick F1 to F10 or leave it blank")
+lst(pt, f"=$H${P0}:$H${GL}", f"C{P0}:D{PL}", "Pick F1 to F10 or leave it blank")
 
 # ================================================================ Calc_H1/2: clean numbers per part
 H0 = 8                                           # first holder column (H)
@@ -241,10 +243,10 @@ for m, w in enumerate(CH):
         w[f"B{r}"] = f"=PARTS!B{q}"
         w[f"C{r}"] = f'=IF(B{r}="",0,IFERROR(INDEX(Calc_In!$B${r1}:$B${r2},MATCH(B{r},Calc_In!$C${r1}:$C${r2},0)),0))'
         w[f"D{r}"] = f"=IF(C{r}=0,0,INT({num(f'INDEX({AREA},C{r},{LAB})')}))"
-        w[f"E{r}"] = f'=IF(PARTS!C{q}="","#"&A{r},PARTS!C{q}&"")'
-        au_, re_ = "JL"[m], "KM"[m]
-        gm = f"MATCH(PARTS!C{q},PARTS!$H${P0}:$H${GL},0)"
-        w[f"F{r}"] = (f'=IF(PARTS!C{q}="",D{r},IFERROR(IF(INDEX(PARTS!${re_}${P0}:${re_}${GL},{gm})="",'
+        pg, au_, re_ = f"PARTS!{'CD'[m]}{q}", "JM"[m], "KN"[m]
+        w[f"E{r}"] = f'=IF({pg}="","#"&A{r},{pg}&"")'
+        gm = f"MATCH({pg},PARTS!$H${P0}:$H${GL},0)"
+        w[f"F{r}"] = (f'=IF({pg}="",D{r},IFERROR(IF(INDEX(PARTS!${re_}${P0}:${re_}${GL},{gm})="",'
                       f'INDEX(PARTS!${au_}${P0}:${au_}${GL},{gm}),INDEX(PARTS!${re_}${P0}:${re_}${GL},{gm})),0))')
         w[f"G{r}"] = f"=MATCH(E{r},E${C0}:E${CL},0)"
         for j in range(NH):
@@ -252,7 +254,7 @@ for m, w in enumerate(CH):
             w[f"{c}{r}"] = f'=IF(OR($C{r}=0,{c}$5=""),0,{num(f"INDEX({AREA},$C{r},{LAB}+{j+1})")})'
 
 # ================================================================ SCENARIOS (own)
-S0, BW = 6, 6                                    # first block column, block width (5 + spacer)
+S0, BW = 7, 6                                    # first block column, block width (5 + spacer)
 R_NAME, R_MODE, R_W, R_HD = 5, 6, 7, 9
 R_MA, R_FA, R_US, R_ID, R_ST = PL + 2, PL + 3, PL + 4, PL + 5, PL + 6
 sb = lambda s: S0 + s * BW
@@ -261,17 +263,16 @@ put(sc, "A2", "Type priority 1, 2, 3 ... for the parts you want to run. Same num
 put(sc, "A3", "Fixed = your own number of machines (optional). The green columns show how many machines each part gets.")
 for r, t in ((R_NAME, "Scenario name"), (R_MODE, "Shared fixtures: SPLIT or PRIORITY"), (R_W, "Weight in the average (blank = 1)")):
     put(sc, f"B{r}", t, bold)
-for c, t in zip("ABC", ("#", "Part", "Fixture group")):
+for c, t in zip("ABCDEF", ("#", "Part", *(f"=PARTS!{x}{P0-1}" for x in "CDEF"))):
     sc[f"{c}{R_HD}"] = t
-sc[f"D{R_HD}"], sc[f"E{R_HD}"] = f"=PARTS!D{P0-1}", f"=PARTS!E{P0-1}"
-head(sc, f"A{R_HD}:E{R_HD}")
+head(sc, f"A{R_HD}:F{R_HD}")
 for i in range(NP):
     r = P0 + i
     sc[f"A{r}"] = i + 1
     sc[f"B{r}"] = f"=PARTS!B{r}"
-    sc[f"C{r}"] = f'=PARTS!C{r}&""'
-    sc[f"D{r}"], sc[f"E{r}"] = f"=PARTS!D{r}", f"=PARTS!E{r}"
-style(sc, f"A{P0}:E{PL}")
+    for c in "CD": sc[f"{c}{r}"] = f'=PARTS!{c}{r}&""'
+    for c in "EF": sc[f"{c}{r}"] = f"=PARTS!{c}{r}"
+style(sc, f"A{P0}:F{PL}")
 style(sc, f"B{P0}:B{PL}", bold, align=LEFT)
 for r, t in ((R_MA, "Machines available"), (R_FA, "Fixtures available for these parts"), (R_US, "Machines used"),
              (R_ID, "Machines idle (no fixture left)"), (R_ST, "STATUS")):
@@ -392,7 +393,7 @@ for s in range(NO):
     sc.column_dimensions[p].width = 13
     for c in (f1, f2, g1, g2): sc.column_dimensions[c].width = 11
     sc.column_dimensions[L(c0 + 5)].width = 3
-for c, w in dict(A=5, B=36, C=10, D=11, E=11).items():
+for c, w in dict(A=5, B=36, C=11, D=11, E=11, F=11).items():
     sc.column_dimensions[c].width = w
 sc.row_dimensions[R_HD].height = 45
 sc.freeze_panes = f"{L(S0)}{P0}"
@@ -530,7 +531,7 @@ for m in (0, 1):
     au.row_dimensions[t - 1].height = 45
     for i in range(NP):
         r = t + i
-        au[f"A{r}"], au[f"B{r}"], au[f"C{r}"] = f"=PARTS!B{P0+i}", f'=PARTS!C{P0+i}&""', f"=PARTS!{'DE'[m]}{P0+i}"
+        au[f"A{r}"], au[f"B{r}"], au[f"C{r}"] = f"=PARTS!B{P0+i}", f'=PARTS!{"CD"[m]}{P0+i}&""', f"=PARTS!{'EF'[m]}{P0+i}"
         for k in range(NA):
             c = L(4 + k)
             au[f"{c}{r}"] = f'=IF(OR($A{r}="",{c}${t-1}=""),"",{S}!{L(eb(NO+k)+EW-1)}{C0+i})'
